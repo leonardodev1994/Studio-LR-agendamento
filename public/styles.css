@@ -139,41 +139,76 @@ nav a:hover,
 
 .hero {
   position: relative;
-  isolation: isolate;
   overflow: hidden;
-  min-height: calc(100svh - 66px);
+  min-height: min(760px, calc(100svh - 66px));
   display: grid;
+  grid-template-columns: minmax(0, 0.9fr) minmax(380px, 1.1fr);
   align-items: center;
-  padding: clamp(34px, 7vw, 78px) clamp(18px, 5vw, 72px);
-  background: var(--soft) url("/assets/optimized/servicos/gel-tips.jpg") center / cover;
-}
-
-.hero-video,
-.hero-overlay {
-  position: absolute;
-  inset: 0;
-}
-
-.hero-video {
-  z-index: -2;
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-  object-position: center;
-  background: var(--soft);
-}
-
-.hero-overlay {
-  z-index: -1;
+  gap: clamp(32px, 6vw, 88px);
+  padding: clamp(42px, 6vw, 78px) clamp(18px, 6vw, 92px);
   background:
-    radial-gradient(circle at center, rgba(255,255,255,0.96) 0%, rgba(255,255,255,0.86) 34%, rgba(245,241,238,0.54) 62%, rgba(31,31,31,0.18) 100%),
-    linear-gradient(180deg, rgba(255,255,255,0.76), rgba(245,241,238,0.74));
+    radial-gradient(circle at 12% 14%, rgba(216, 183, 176, 0.34), transparent 30%),
+    linear-gradient(145deg, #fff 0%, var(--soft) 100%);
 }
 
 .hero-copy {
-  width: min(820px, 100%);
-  margin: 0 auto;
-  text-align: center;
+  width: min(600px, 100%);
+  text-align: left;
+}
+
+.hero-portrait {
+  position: relative;
+  width: min(580px, 100%);
+  margin: 0 0 0 auto;
+  overflow: hidden;
+  border: 1px solid rgba(201, 168, 106, 0.38);
+  border-radius: 36px 36px 120px 36px;
+  background: #d9cbc1;
+  box-shadow: 0 32px 80px rgba(31, 31, 31, 0.16);
+}
+
+.hero-portrait::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(180deg, transparent 58%, rgba(20, 16, 14, 0.7));
+  pointer-events: none;
+}
+
+.hero-portrait img {
+  width: 100%;
+  height: min(650px, 72svh);
+  object-fit: cover;
+  object-position: 50% 39%;
+}
+
+.hero-portrait figcaption {
+  position: absolute;
+  z-index: 1;
+  left: clamp(20px, 4vw, 36px);
+  right: 28px;
+  bottom: 26px;
+  color: #fff;
+}
+
+.hero-portrait figcaption strong,
+.hero-portrait figcaption span {
+  display: block;
+}
+
+.hero-portrait figcaption strong {
+  font-family: Georgia, "Times New Roman", serif;
+  font-size: clamp(24px, 3vw, 34px);
+  font-weight: 500;
+}
+
+.hero-portrait figcaption span {
+  margin-top: 5px;
+  color: rgba(255, 255, 255, 0.78);
+  font-size: 12px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
 }
 
 .official-logo {
@@ -225,9 +260,8 @@ h2 {
 
 h1 {
   max-width: 13ch;
-  margin-inline: auto;
-  font-size: clamp(42px, 6vw, 78px);
-  line-height: 1;
+  font-size: clamp(44px, 5.4vw, 76px);
+  line-height: 0.98;
 }
 
 h2 {
@@ -241,8 +275,8 @@ h3 {
 }
 
 .hero-text {
-  max-width: 620px;
-  margin: 20px auto 28px;
+  max-width: 540px;
+  margin: 22px 0 30px;
   color: var(--muted);
   font-size: 18px;
   line-height: 1.7;
@@ -255,6 +289,29 @@ h3 {
   justify-content: center;
   gap: 12px;
   flex-wrap: wrap;
+}
+
+.hero-actions {
+  justify-content: flex-start;
+}
+
+.hero-highlights {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 9px;
+  margin: 28px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.hero-highlights li {
+  padding: 8px 11px;
+  border: 1px solid rgba(201, 168, 106, 0.32);
+  border-radius: 999px;
+  color: var(--muted);
+  background: rgba(255, 255, 255, 0.66);
+  font-size: 12px;
+  font-weight: 800;
 }
 
 .section-heading {
@@ -1338,6 +1395,42 @@ textarea:focus {
 
 .floating-whatsapp:hover {
   background: var(--gold);
+}
+
+.social-cta-section {
+  padding-top: clamp(42px, 6vw, 72px);
+  padding-bottom: clamp(42px, 6vw, 72px);
+  background: var(--white);
+}
+
+.social-cta-card {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: clamp(20px, 4vw, 42px);
+  max-width: 1080px;
+  margin: 0 auto;
+  padding: clamp(22px, 4vw, 38px);
+  border: 1px solid var(--line);
+  border-radius: 28px;
+  background: var(--soft);
+  box-shadow: var(--soft-shadow);
+}
+
+.social-cta-card > img {
+  width: clamp(76px, 9vw, 116px);
+  height: clamp(76px, 9vw, 116px);
+  object-fit: contain;
+}
+
+.social-cta-card h2 {
+  font-size: clamp(28px, 4vw, 44px);
+}
+
+.social-cta-card p:not(.eyebrow) {
+  margin: 12px 0 0;
+  color: var(--muted);
+  line-height: 1.65;
 }
 
 .site-footer {
@@ -3012,23 +3105,39 @@ textarea:focus {
   }
 
   .hero {
+    grid-template-columns: 1fr;
+    gap: 30px;
     min-height: auto;
-    padding-top: 28px;
+    padding-top: 42px;
   }
 
-  .hero-overlay {
-    background:
-      radial-gradient(circle at center, rgba(255,255,255,0.96) 0%, rgba(255,255,255,0.88) 50%, rgba(245,241,238,0.68) 100%),
-      linear-gradient(180deg, rgba(245,241,238,0.28), rgba(31,31,31,0.06));
+  .hero-copy {
+    text-align: center;
   }
 
-  .hero-logo {
-    width: min(390px, 88vw);
-    margin-bottom: 8px;
+  .hero-copy h1 {
+    margin-inline: auto;
   }
 
-  .hero-logo img {
-    max-height: 210px;
+  .hero-text {
+    margin-inline: auto;
+  }
+
+  .hero-actions,
+  .hero-highlights {
+    justify-content: center;
+  }
+
+  .hero-portrait {
+    width: 100%;
+    margin: 0;
+    border-radius: 28px 28px 72px 28px;
+  }
+
+  .hero-portrait img {
+    height: auto;
+    aspect-ratio: 4 / 5;
+    object-position: 50% 36%;
   }
 
   .services-grid,
@@ -3155,6 +3264,12 @@ textarea:focus {
     align-items: flex-start;
     flex-direction: column;
     padding-bottom: 86px;
+  }
+
+  .social-cta-card {
+    grid-template-columns: 1fr;
+    justify-items: center;
+    text-align: center;
   }
 
   .studio-video-frame video {

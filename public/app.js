@@ -29,11 +29,6 @@ const clientLookupForm = document.querySelector("#clientLookupForm");
 const clientLookupMessage = document.querySelector("#clientLookupMessage");
 const clientAppointments = document.querySelector("#clientAppointments");
 const floatingWhatsapp = document.querySelector("#floatingWhatsapp");
-const workGallery = document.querySelector("#workGallery");
-const instagramGallery = document.querySelector("#instagramGallery");
-const lightbox = document.querySelector("#lightbox");
-const lightboxImage = document.querySelector("#lightboxImage");
-const lightboxCaption = document.querySelector("#lightboxCaption");
 const serviceSegmentButtons = document.querySelectorAll("[data-service-segment]");
 const servicesTitle = document.querySelector("#servicesTitle");
 const heroEyebrow = document.querySelector("#heroEyebrow");
@@ -142,21 +137,8 @@ const publicServices = [
     icon: "◇",
   },
 ];
-let galleryItems = Array.from({ length: 18 }, (_, index) => {
-  const number = String(index + 1).padStart(2, "0");
-  return {
-    src: `/assets/optimized/galeria/thumbs/galeria-${number}.jpg`,
-    thumb_src: `/assets/optimized/galeria/thumbs/galeria-${number}.jpg`,
-    full_src: `/assets/optimized/galeria/galeria-${number}.jpg`,
-    alt: `Trabalho Studio LR ${number}`,
-    caption: `Studio LR ${number}`,
-  };
-});
-const instagramWorkIndexes = [0, 2, 4, 7, 10, 14];
-let currentLightboxIndex = 0;
 let bookingSubmitting = false;
 let bookingCompleted = false;
-let galleriesLoaded = false;
 let lastConsentFocus = null;
 
 function todayIso() {
@@ -378,86 +360,14 @@ function setServiceSegment(segment) {
   const piercingMode = state.serviceSegment === "piercing";
   servicesTitle.textContent = piercingMode ? "Escolha sua perfuração" : "Escolha seu cuidado";
   heroEyebrow.textContent = piercingMode ? "Studio LR · Body Piercing" : "Studio LR · Nail Design";
-  heroTitle.textContent = piercingMode ? "Expressão, identidade e cuidado em cada detalhe." : "Beleza, cuidado e autoestima em cada detalhe.";
+  heroTitle.textContent = piercingMode ? "Body piercing com avaliação e cuidado." : "Seu horário de beleza com Letícia Rodrigues.";
   heroText.textContent = piercingMode
-    ? "Conheça as possibilidades de perfuração e agende uma avaliação personalizada de anatomia e posicionamento."
-    : "Agende seu horário e escolha o cuidado ideal para unhas elegantes e acabamento impecável.";
+    ? "Escolha a perfuração e reserve uma avaliação personalizada de anatomia e posicionamento."
+    : "Escolha o serviço, informe seus dados e reserve seu melhor horário em poucos passos.";
   renderServices();
 }
 
 serviceSegmentButtons.forEach((button) => button.addEventListener("click", () => setServiceSegment(button.dataset.serviceSegment)));
-
-function renderGalleries() {
-  if (workGallery) {
-    workGallery.innerHTML = galleryItems
-      .map((item, index) => {
-        const thumb = item.thumb_src || item.src;
-        return `
-        <button class="work-photo" type="button" data-gallery-index="${index}" aria-label="Ampliar ${item.alt}">
-          <img src="${thumb}" alt="${item.alt}" loading="lazy" decoding="async" fetchpriority="low" onerror="this.closest('button')?.classList.add('image-failed')">
-        </button>
-      `;
-      })
-      .join("");
-  }
-
-  if (instagramGallery) {
-    instagramGallery.innerHTML = instagramWorkIndexes
-      .map((galleryIndex) => {
-        const item = galleryItems[galleryIndex];
-        const thumb = item.thumb_src || item.src;
-        return `
-        <button class="instagram-work-card" type="button" data-gallery-index="${galleryIndex}" aria-label="Ampliar ${item.alt}">
-          <img src="${thumb}" alt="${item.alt}" loading="lazy" decoding="async" fetchpriority="low" onerror="this.closest('button')?.classList.add('image-failed')">
-        </button>
-      `;
-      })
-      .join("");
-  }
-
-  document.querySelectorAll("[data-gallery-index]").forEach((button) => {
-    button.addEventListener("click", () => openLightbox(Number(button.dataset.galleryIndex)));
-  });
-}
-
-function renderGalleryPlaceholders() {
-  if (workGallery) {
-    workGallery.innerHTML = Array.from({ length: 6 }, (_, index) => `
-      <div class="work-photo media-skeleton" aria-hidden="true">
-        <span>${String(index + 1).padStart(2, "0")}</span>
-      </div>
-    `).join("");
-  }
-  if (instagramGallery) {
-    instagramGallery.innerHTML = Array.from({ length: 6 }, (_, index) => `
-      <div class="instagram-work-card media-skeleton" aria-hidden="true">
-        <span>${String(index + 1).padStart(2, "0")}</span>
-      </div>
-    `).join("");
-  }
-}
-
-function openLightbox(index) {
-  currentLightboxIndex = index;
-  const item = galleryItems[currentLightboxIndex];
-  lightboxImage.src = item.full_src || item.src;
-  lightboxImage.alt = item.alt;
-  lightboxCaption.textContent = item.caption;
-  lightbox.classList.remove("hidden");
-  lightbox.setAttribute("aria-hidden", "false");
-  document.body.classList.add("no-scroll");
-}
-
-function closeLightbox() {
-  lightbox.classList.add("hidden");
-  lightbox.setAttribute("aria-hidden", "true");
-  document.body.classList.remove("no-scroll");
-}
-
-function moveLightbox(direction) {
-  const nextIndex = (currentLightboxIndex + direction + galleryItems.length) % galleryItems.length;
-  openLightbox(nextIndex);
-}
 
 function selectService(serviceId) {
   state.selectedServiceId = String(serviceId);
@@ -582,23 +492,6 @@ function closeConsentModal() {
   lastConsentFocus?.focus?.();
 }
 
-async function loadGalleryItems() {
-  try {
-    const payload = await api("/api/public/gallery");
-    if (payload.gallery?.length) {
-      galleryItems = payload.gallery.map((item, index) => ({
-        src: item.src,
-        thumb_src: item.thumb_src || item.src,
-        full_src: item.full_src || item.src,
-        alt: item.alt || `Trabalho Studio LR ${String(index + 1).padStart(2, "0")}`,
-        caption: item.caption || `Studio LR ${String(index + 1).padStart(2, "0")}`,
-      }));
-    }
-  } catch (error) {
-    console.warn(error);
-  }
-}
-
 async function loadCatalog() {
   try {
     const payload = await api("/api/public/catalog");
@@ -606,13 +499,6 @@ async function loadCatalog() {
   } catch (error) {
     console.warn(error);
   }
-}
-
-async function loadGalleriesWhenNeeded() {
-  if (galleriesLoaded) return;
-  galleriesLoaded = true;
-  await loadGalleryItems();
-  renderGalleries();
 }
 
 function observeOnce(elements, callback, rootMargin = "500px") {
@@ -973,20 +859,12 @@ async function start() {
   const payload = await api("/api/public/services");
   state.services = payload.services;
   renderServices();
-  renderGalleryPlaceholders();
-  observeOnce([workGallery, instagramGallery], loadGalleriesWhenNeeded, "700px");
   setupLazyVideos();
   if (linkedPhone && linkedAccess) clientLookupForm?.requestSubmit();
 }
 
 start().catch((error) => setMessage(error.message));
 
-document.querySelector("[data-lightbox-close]")?.addEventListener("click", closeLightbox);
-document.querySelector("[data-lightbox-prev]")?.addEventListener("click", () => moveLightbox(-1));
-document.querySelector("[data-lightbox-next]")?.addEventListener("click", () => moveLightbox(1));
-lightbox?.addEventListener("click", (event) => {
-  if (event.target === lightbox) closeLightbox();
-});
 document.addEventListener("keydown", (event) => {
   if (consentModal && !consentModal.classList.contains("hidden")) {
     if (event.key === "Escape") closeConsentModal();
@@ -1002,8 +880,4 @@ document.addEventListener("keydown", (event) => {
     }
     return;
   }
-  if (!lightbox || lightbox.classList.contains("hidden")) return;
-  if (event.key === "Escape") closeLightbox();
-  if (event.key === "ArrowLeft") moveLightbox(-1);
-  if (event.key === "ArrowRight") moveLightbox(1);
 });
