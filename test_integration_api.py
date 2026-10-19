@@ -86,6 +86,15 @@ class IntegrationApiTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertTrue(payload["ok"])
 
+    def test_snapshot_accepts_the_full_admin_history_window(self):
+        status, payload = self.request(
+            "GET",
+            "/api/integration/v1/snapshot?from=2000-01-01&to=2100-12-31",
+        )
+        self.assertEqual(status, 200)
+        self.assertIn("appointments", payload)
+        self.assertEqual(payload["range"], {"from": "2000-01-01", "to": "2100-12-31"})
+
     def test_multi_service_create_is_idempotent_and_blocks_overlaps(self):
         date_value = self.future_weekday(0)
         body = {

@@ -2539,8 +2539,12 @@ class Handler(SimpleHTTPRequestHandler):
             raise ValueError("Informe datas válidas no formato AAAA-MM-DD.")
         if start > end:
             raise ValueError("A data inicial deve ser anterior à data final.")
-        if (end - start).days > 730:
-            raise ValueError("Consulte no máximo dois anos por vez.")
+        # The authenticated administrative panel needs one complete snapshot so
+        # it can preserve historical appointments while reconciling identifiers.
+        # This route is protected by INTEGRATION_TOKEN and the database query is
+        # bounded, so allow the panel's 2000-2100 synchronization window.
+        if (end - start).days > 37000:
+            raise ValueError("O intervalo máximo da integração é de cem anos.")
         return start.isoformat(), end.isoformat()
 
     def route_integration_get(self, parsed):
