@@ -360,6 +360,7 @@ if not SECRET_KEY:
     SECRET_KEY = secrets.token_urlsafe(32)
 WHATSAPP_NUMBER = os.environ.get("LETICIA_WHATSAPP", "")
 INSTAGRAM_URL = os.environ.get("INSTAGRAM_URL", "")
+INTEGRATION_TOKEN = os.environ.get("INTEGRATION_TOKEN", "").strip()
 HOST = os.environ.get("HOST", "0.0.0.0" if APP_ENV == "production" else "127.0.0.1")
 PORT = int(os.environ.get("PORT", "8000"))
 
@@ -505,8 +506,7 @@ class Database:
                 status TEXT NOT NULL DEFAULT 'Pendente'
                     CHECK(status IN ('Pendente', 'Confirmado', 'Cancelado', 'Concluído')),
                 created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                UNIQUE(appointment_date, appointment_time)
+                updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
             );
             CREATE TABLE IF NOT EXISTS weekly_hours (
                 id SERIAL PRIMARY KEY,
@@ -551,6 +551,18 @@ class Database:
                     CHECK(status IN ('Pendente', 'Resolvida', 'Cancelada')),
                 created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
             );
+            CREATE TABLE IF NOT EXISTS appointment_services (
+                appointment_id INTEGER NOT NULL REFERENCES appointments(id) ON DELETE CASCADE,
+                service_id INTEGER NOT NULL REFERENCES services(id),
+                position INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (appointment_id, service_id)
+            );
+            CREATE TABLE IF NOT EXISTS integration_keys (
+                idempotency_key TEXT PRIMARY KEY,
+                operation TEXT NOT NULL,
+                appointment_id INTEGER REFERENCES appointments(id),
+                created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
             """
         return """
         CREATE TABLE IF NOT EXISTS services (
@@ -587,8 +599,7 @@ class Database:
             status TEXT NOT NULL DEFAULT 'Pendente'
                 CHECK(status IN ('Pendente', 'Confirmado', 'Cancelado', 'Concluído')),
             created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-            UNIQUE(appointment_date, appointment_time)
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
         );
         CREATE TABLE IF NOT EXISTS weekly_hours (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -631,6 +642,18 @@ class Database:
             message TEXT NOT NULL DEFAULT '',
             status TEXT NOT NULL DEFAULT 'Pendente'
                 CHECK(status IN ('Pendente', 'Resolvida', 'Cancelada')),
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE TABLE IF NOT EXISTS appointment_services (
+            appointment_id INTEGER NOT NULL REFERENCES appointments(id) ON DELETE CASCADE,
+            service_id INTEGER NOT NULL REFERENCES services(id),
+            position INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (appointment_id, service_id)
+        );
+        CREATE TABLE IF NOT EXISTS integration_keys (
+            idempotency_key TEXT PRIMARY KEY,
+            operation TEXT NOT NULL,
+            appointment_id INTEGER REFERENCES appointments(id),
             created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
         );
         CREATE TABLE IF NOT EXISTS piercing_consents (
@@ -814,6 +837,17 @@ def run_migrations(conn):
         execute(
             conn,
             """
+            CREATE TABLE IF NOT EXISTS integration_keys (
+                idempotency_key TEXT PRIMARY KEY,
+                operation TEXT NOT NULL,
+                appointment_id INTEGER REFERENCES appointments(id),
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+            """,
+        )
+        execute(
+            conn,
+            """
             CREATE TABLE IF NOT EXISTS blocked_slots (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 slot_date TEXT NOT NULL,
@@ -877,6 +911,29 @@ def run_migrations(conn):
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_piercing_consents_receipt_code "
             "ON piercing_consents(receipt_code) WHERE receipt_code != ''",
         )
+        execute(
+            conn,
+            """
+            CREATE TABLE IF NOT EXISTS appointment_services (
+                appointment_id INTEGER NOT NULL REFERENCES appointments(id) ON DELETE CASCADE,
+                service_id INTEGER NOT NULL REFERENCES services(id),
+                position INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (appointment_id, service_id)
+            )
+            """,
+        )
+        execute(
+            conn,
+            """
+            INSERT OR IGNORE INTO appointment_services (appointment_id, service_id, position)
+            SELECT id, service_id, 0 FROM appointments
+            """,
+        )
+        execute(
+            conn,
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_appointments_active_start "
+            "ON appointments(appointment_date, appointment_time) WHERE status != 'Cancelado'",
+        )
         return
 
     with conn.cursor() as cursor:
@@ -903,6 +960,37 @@ def run_migrations(conn):
                 UNIQUE(slot_date, slot_time)
             )
             """
+        )
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS appointment_services (
+                appointment_id INTEGER NOT NULL REFERENCES appointments(id) ON DELETE CASCADE,
+                service_id INTEGER NOT NULL REFERENCES services(id),
+                position INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (appointment_id, service_id)
+            )
+            """
+        )
+        cursor.execute(
+            """
+            INSERT INTO appointment_services (appointment_id, service_id, position)
+            SELECT id, service_id, 0 FROM appointments
+            ON CONFLICT (appointment_id, service_id) DO NOTHING
+            """
+        )
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS integration_keys (
+                idempotency_key TEXT PRIMARY KEY,
+                operation TEXT NOT NULL,
+                appointment_id INTEGER REFERENCES appointments(id),
+                created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+        cursor.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_appointments_active_start "
+            "ON appointments(appointment_date, appointment_time) WHERE status <> 'Cancelado'"
         )
 
 
@@ -1554,6 +1642,12 @@ def appointment_rows(conn, date_value=None, status_filter="", service_filter="",
     ).fetchall()
     appointments = rows_dict(rows)
     for appointment in appointments:
+        services = appointment_service_rows(conn, appointment["id"])
+        appointment["services"] = services
+        appointment["service_ids"] = [service["id"] for service in services] or [appointment["service_id"]]
+        if services:
+            appointment["service_names"] = [service["name"] for service in services]
+            appointment["duration_minutes"] = sum(int(service["duration_minutes"]) for service in services)
         appointment["price_label"] = price_label(appointment["price_cents"])
         appointment["source_label"] = "Site" if appointment.get("source") == "site" else "Admin"
     return appointments
@@ -1948,7 +2042,114 @@ def weekday_for(date_value):
     return dt.date.fromisoformat(date_value).weekday()
 
 
-def slots_for(date_value, service_id=None):
+def appointment_service_rows(conn, appointment_id):
+    rows = execute(
+        conn,
+        """
+        SELECT s.id, s.catalog_key, s.name, s.price_cents, s.duration_minutes,
+               aps.position
+        FROM appointment_services aps
+        JOIN services s ON s.id = aps.service_id
+        WHERE aps.appointment_id = ?
+        ORDER BY aps.position, s.id
+        """,
+        (appointment_id,),
+    ).fetchall()
+    return rows_dict(rows)
+
+
+def set_appointment_services(conn, appointment_id, service_ids):
+    normalized = []
+    for value in service_ids:
+        service_id = int(value)
+        if service_id not in normalized:
+            normalized.append(service_id)
+    if not normalized:
+        raise ValueError("Selecione ao menos um serviço.")
+    placeholders = ",".join("?" for _ in normalized)
+    rows = execute(
+        conn,
+        f"SELECT id FROM services WHERE active = 1 AND id IN ({placeholders})",
+        tuple(normalized),
+    ).fetchall()
+    found = {int(row["id"]) for row in rows}
+    if found != set(normalized):
+        raise ValueError("Um ou mais serviços são inválidos.")
+    execute(conn, "DELETE FROM appointment_services WHERE appointment_id = ?", (appointment_id,))
+    for position, service_id in enumerate(normalized):
+        execute(
+            conn,
+            "INSERT INTO appointment_services (appointment_id, service_id, position) VALUES (?, ?, ?)",
+            (appointment_id, service_id, position),
+        )
+
+
+def service_selection(conn, service_ids):
+    normalized = []
+    for value in service_ids:
+        try:
+            service_id = int(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Serviço inválido.") from exc
+        if service_id not in normalized:
+            normalized.append(service_id)
+    if not normalized:
+        raise ValueError("Selecione ao menos um serviço.")
+    placeholders = ",".join("?" for _ in normalized)
+    rows = rows_dict(execute(
+        conn,
+        f"SELECT id, catalog_key, name, price_cents, duration_minutes FROM services "
+        f"WHERE active = 1 AND id IN ({placeholders})",
+        tuple(normalized),
+    ).fetchall())
+    by_id = {int(row["id"]): row for row in rows}
+    if set(by_id) != set(normalized):
+        raise ValueError("Um ou mais serviços são inválidos.")
+    ordered = [by_id[service_id] for service_id in normalized]
+    return {
+        "services": ordered,
+        "duration_minutes": sum(int(row["duration_minutes"]) for row in ordered),
+        "price_cents": sum(int(row["price_cents"]) for row in ordered),
+    }
+
+
+def lock_appointment_day(conn, date_value):
+    """Serialize writes for one day so the final availability check is atomic."""
+    if database.kind == "postgres":
+        execute(conn, "SELECT pg_advisory_xact_lock(hashtext(?))", (date_value,))
+
+
+def appointment_conflicts(conn, date_value, time_value, duration_minutes, exclude_id=None):
+    start = to_minutes(time_value)
+    end = start + max(1, int(duration_minutes))
+    params = [date_value]
+    exclude_sql = ""
+    if exclude_id is not None:
+        exclude_sql = "AND a.id != ?"
+        params.append(int(exclude_id))
+    rows = execute(
+        conn,
+        f"""
+        SELECT a.id, a.appointment_time,
+               COALESCE(SUM(aps_service.duration_minutes), primary_service.duration_minutes) AS duration_minutes
+        FROM appointments a
+        JOIN services primary_service ON primary_service.id = a.service_id
+        LEFT JOIN appointment_services aps ON aps.appointment_id = a.id
+        LEFT JOIN services aps_service ON aps_service.id = aps.service_id
+        WHERE a.appointment_date = ? AND a.status != 'Cancelado' {exclude_sql}
+        GROUP BY a.id, a.appointment_time, primary_service.duration_minutes
+        """,
+        tuple(params),
+    ).fetchall()
+    for row in rows:
+        existing_start = to_minutes(str(row["appointment_time"])[:5])
+        existing_end = existing_start + int(row["duration_minutes"] or 90)
+        if start < existing_end and existing_start < end:
+            return True
+    return False
+
+
+def slots_for(date_value, service_id=None, duration_minutes=None):
     if not parse_date(date_value):
         return []
 
@@ -1988,17 +2189,19 @@ def slots_for(date_value, service_id=None):
     ).fetchall()
     blocked_values = {row["slot_time"] for row in blocked_slots}
 
-    taken = execute(
-        conn,
-        """
-        SELECT appointment_time FROM appointments
-        WHERE appointment_date = ? AND status != 'Cancelado'
-        """,
-        (date_value,),
-    ).fetchall()
-    taken_values = {row["appointment_time"] for row in taken}
+    try:
+        requested = service_selection(conn, [service_id]) if service_id else None
+        requested_duration = int(duration_minutes or (requested["duration_minutes"] if requested else 90))
+    except ValueError:
+        conn.close()
+        return []
+    available = [
+        slot for slot in set(slots)
+        if slot not in blocked_values
+        and not appointment_conflicts(conn, date_value, slot, requested_duration)
+    ]
     conn.close()
-    return sorted(slot for slot in set(slots) if slot not in taken_values and slot not in blocked_values)
+    return sorted(available)
 
 
 def appointment_payload(appointment_id):
@@ -2052,6 +2255,125 @@ def appointment_payload(appointment_id):
     data["whatsapp_url"] = f"https://wa.me/{WHATSAPP_NUMBER}?text={quote(message)}"
     data["price_label"] = price_label(data["price_cents"])
     return data
+
+
+PANEL_STATUS_TO_SITE = {
+    "Agendado": "Pendente",
+    "Pendente": "Pendente",
+    "Confirmado": "Confirmado",
+    "Cancelado": "Cancelado",
+    "Concluído": "Concluído",
+    "Concluido": "Concluído",
+}
+SITE_STATUS_TO_PANEL = {
+    "Pendente": "Agendado",
+    "Confirmado": "Confirmado",
+    "Cancelado": "Cancelado",
+    "Concluído": "Concluído",
+}
+
+
+def normalized_appointment_status(value, default="Pendente"):
+    status = PANEL_STATUS_TO_SITE.get(str(value or default).strip())
+    if not status:
+        raise ValueError("Status inválido.")
+    return status
+
+
+def integration_appointment_rows(conn, start_date, end_date):
+    rows = rows_dict(execute(
+        conn,
+        """
+        SELECT a.id, a.service_id, a.client_id, a.appointment_date, a.appointment_time,
+               a.notes, a.status, a.source, a.charged_price_cents, a.created_at, a.updated_at,
+               c.name AS client_name, c.phone AS client_phone,
+               c.neighborhood AS client_neighborhood
+        FROM appointments a
+        JOIN clients c ON c.id = a.client_id
+        WHERE a.appointment_date >= ? AND a.appointment_date <= ?
+        ORDER BY a.appointment_date, a.appointment_time, a.id
+        """,
+        (start_date, end_date),
+    ).fetchall())
+    for item in rows:
+        services = appointment_service_rows(conn, item["id"])
+        if not services:
+            fallback = execute(
+                conn,
+                "SELECT id, catalog_key, name, price_cents, duration_minutes, 0 AS position "
+                "FROM services WHERE id = ?",
+                (item["service_id"],),
+            ).fetchone()
+            services = [dict(fallback)] if fallback else []
+        item["services"] = services
+        item["service_ids"] = [service["id"] for service in services]
+        item["service_names"] = [service["name"] for service in services]
+        item["duration_minutes"] = sum(int(service["duration_minutes"]) for service in services)
+        catalog_total = sum(int(service["price_cents"]) for service in services)
+        item["price_cents"] = int(
+            catalog_total if item["charged_price_cents"] is None else item["charged_price_cents"]
+        )
+        item["panel_status"] = SITE_STATUS_TO_PANEL.get(item["status"], item["status"])
+        item["external_id"] = f"studio-lr:{item['id']}"
+    return rows
+
+
+def integration_snapshot(start_date, end_date):
+    conn = db()
+    try:
+        services = rows_dict(execute(
+            conn,
+            """
+            SELECT id, catalog_key, name, price_cents, duration_minutes, description, active
+            FROM services ORDER BY name
+            """,
+        ).fetchall())
+        clients = rows_dict(execute(
+            conn,
+            """
+            SELECT id, name, phone, neighborhood, birth_date, created_at
+            FROM clients ORDER BY name
+            """,
+        ).fetchall())
+        hours = rows_dict(execute(
+            conn,
+            "SELECT id, weekday, start_time, end_time, slot_minutes, active "
+            "FROM weekly_hours ORDER BY weekday, start_time",
+        ).fetchall())
+        blocked_days = rows_dict(execute(
+            conn,
+            "SELECT id, block_date, reason FROM blocked_days "
+            "WHERE block_date >= ? AND block_date <= ? ORDER BY block_date",
+            (start_date, end_date),
+        ).fetchall())
+        blocked_slots = rows_dict(execute(
+            conn,
+            "SELECT id, slot_date, slot_time, reason FROM blocked_slots "
+            "WHERE slot_date >= ? AND slot_date <= ? ORDER BY slot_date, slot_time",
+            (start_date, end_date),
+        ).fetchall())
+        extra_slots = rows_dict(execute(
+            conn,
+            "SELECT id, slot_date, slot_time, note FROM extra_slots "
+            "WHERE slot_date >= ? AND slot_date <= ? ORDER BY slot_date, slot_time",
+            (start_date, end_date),
+        ).fetchall())
+        return {
+            "schema_version": 1,
+            "generated_at": utc_timestamp(),
+            "range": {"from": start_date, "to": end_date},
+            "services": services,
+            "clients": clients,
+            "appointments": integration_appointment_rows(conn, start_date, end_date),
+            "availability": {
+                "weekly_hours": hours,
+                "blocked_days": blocked_days,
+                "blocked_slots": blocked_slots,
+                "extra_slots": extra_slots,
+            },
+        }
+    finally:
+        conn.close()
 
 
 def client_appointments(phone, access_token=""):
@@ -2154,7 +2476,7 @@ class Handler(SimpleHTTPRequestHandler):
         parsed = urlparse(self.path)
         if parsed.path.startswith("/assets/"):
             self.send_header("Cache-Control", "public, max-age=31536000, immutable")
-        elif parsed.path.startswith(("/api/public/client-", "/api/public/consent-receipt")):
+        elif parsed.path.startswith(("/api/public/client-", "/api/public/consent-receipt", "/api/integration/")):
             self.send_header("Cache-Control", "no-store")
         elif parsed.path.endswith((".html", "/")) or parsed.path in ["/admin", "/cuidados", "/comprovante"]:
             self.send_header("Cache-Control", "no-cache")
@@ -2171,7 +2493,27 @@ class Handler(SimpleHTTPRequestHandler):
         self.bad("Login necessário.", 401)
         return False
 
+    def integration_authed(self):
+        if not INTEGRATION_TOKEN:
+            return False
+        authorization = str(self.headers.get("Authorization", ""))
+        if not authorization.startswith("Bearer "):
+            return False
+        provided = authorization[7:].strip()
+        return bool(provided and hmac.compare_digest(provided, INTEGRATION_TOKEN))
+
+    def require_integration_auth(self):
+        if not INTEGRATION_TOKEN:
+            self.bad("Integração administrativa ainda não configurada.", 503)
+            return False
+        if self.integration_authed():
+            return True
+        self.bad("Credencial de integração inválida.", 401)
+        return False
+
     def route_get(self, parsed):
+        if parsed.path.startswith("/api/integration/v1/"):
+            return self.route_integration_get(parsed)
         if parsed.path.startswith("/api/public/") or parsed.path in [
             "/api/health",
             "/api/config",
@@ -2185,6 +2527,56 @@ class Handler(SimpleHTTPRequestHandler):
             return self.route_public_get(parsed)
         if parsed.path.startswith("/api/admin/"):
             return self.route_admin_get(parsed)
+        self.send_error(404)
+
+    def integration_date_range(self, query):
+        today = dt.date.today()
+        start_value = str(query.get("from", [(today - dt.timedelta(days=30)).isoformat()])[0])
+        end_value = str(query.get("to", [(today + dt.timedelta(days=120)).isoformat()])[0])
+        start = parse_date(start_value)
+        end = parse_date(end_value)
+        if not start or not end:
+            raise ValueError("Informe datas válidas no formato AAAA-MM-DD.")
+        if start > end:
+            raise ValueError("A data inicial deve ser anterior à data final.")
+        if (end - start).days > 730:
+            raise ValueError("Consulte no máximo dois anos por vez.")
+        return start.isoformat(), end.isoformat()
+
+    def route_integration_get(self, parsed):
+        if not self.require_integration_auth():
+            return
+        query = parse_qs(parsed.query)
+        if parsed.path == "/api/integration/v1/health":
+            return self.json({
+                "ok": True,
+                "schema_version": 1,
+                "database": database.kind,
+                "persistent_storage": database.kind == "postgres",
+            })
+        if parsed.path == "/api/integration/v1/snapshot":
+            try:
+                start_date, end_date = self.integration_date_range(query)
+            except ValueError as exc:
+                return self.bad(str(exc))
+            return self.json(integration_snapshot(start_date, end_date))
+        if parsed.path == "/api/integration/v1/availability":
+            date_value = str(query.get("date", [""])[0]).strip()
+            service_values = query.get("service_id", []) + query.get("service_ids", [])
+            service_ids = []
+            for value in service_values:
+                service_ids.extend(part for part in str(value).split(",") if part)
+            if not parse_date(date_value):
+                return self.bad("Informe uma data válida.")
+            conn = db()
+            try:
+                selection = service_selection(conn, service_ids) if service_ids else {"duration_minutes": 90}
+                slots = slots_for(date_value, duration_minutes=selection["duration_minutes"])
+                return self.json({"date": date_value, "slots": slots})
+            except ValueError as exc:
+                return self.bad(str(exc))
+            finally:
+                conn.close()
         self.send_error(404)
 
     def route_public_get(self, parsed):
@@ -2471,6 +2863,8 @@ class Handler(SimpleHTTPRequestHandler):
             conn.close()
 
     def route_post(self, parsed):
+        if parsed.path.startswith("/api/integration/v1/"):
+            return self.route_integration_post(parsed)
         if parsed.path in [
             "/api/appointments", "/api/public/appointments",
             "/api/public/client-consent", "/api/public/client-aftercare",
@@ -2480,6 +2874,190 @@ class Handler(SimpleHTTPRequestHandler):
             return self.route_public_post(parsed)
         if parsed.path.startswith("/api/admin/"):
             return self.route_admin_post(parsed)
+        self.send_error(404)
+
+    def integration_service_ids(self, payload, current_service_id=None):
+        values = payload.get("service_ids")
+        if values is None and isinstance(payload.get("services"), list):
+            values = [item.get("id") if isinstance(item, dict) else item for item in payload["services"]]
+        if values is None and payload.get("service_id") is not None:
+            values = [payload.get("service_id")]
+        if values is None and current_service_id is not None:
+            values = [current_service_id]
+        if not isinstance(values, list):
+            values = [values]
+        return values
+
+    def integration_appointment_response(self, conn, appointment_id):
+        row = execute(
+            conn,
+            "SELECT appointment_date FROM appointments WHERE id = ?",
+            (appointment_id,),
+        ).fetchone()
+        if not row:
+            return None
+        matches = integration_appointment_rows(
+            conn,
+            str(row["appointment_date"]),
+            str(row["appointment_date"]),
+        )
+        return next((item for item in matches if int(item["id"]) == int(appointment_id)), None)
+
+    def route_integration_post(self, parsed):
+        if not self.require_integration_auth():
+            return
+        try:
+            payload = parse_json(self)
+        except json.JSONDecodeError:
+            return self.bad("JSON inválido.")
+
+        if parsed.path == "/api/integration/v1/appointments":
+            client = payload.get("client", {}) if isinstance(payload.get("client"), dict) else {}
+            client_name = str(client.get("name", payload.get("client_name", ""))).strip()
+            client_phone = phone_digits(client.get("phone", payload.get("client_phone", "")))
+            neighborhood = str(client.get("neighborhood", payload.get("client_neighborhood", ""))).strip()
+            date_value = str(payload.get("date", payload.get("appointment_date", ""))).strip()
+            time_value = str(payload.get("time", payload.get("appointment_time", ""))).strip()[:5]
+            notes = str(payload.get("notes", "")).strip()
+            idempotency_key = str(
+                self.headers.get("Idempotency-Key", payload.get("idempotency_key", ""))
+            ).strip()[:200]
+            if not client_name:
+                return self.bad("Informe o nome da cliente.")
+            if not valid_phone(client_phone):
+                return self.bad("Informe um WhatsApp válido com DDD.")
+            if not parse_date(date_value):
+                return self.bad("Informe uma data válida.")
+            try:
+                dt.datetime.strptime(time_value, "%H:%M")
+                status = normalized_appointment_status(payload.get("status", "Pendente"))
+            except ValueError as exc:
+                return self.bad(str(exc) if str(exc) else "Informe um horário válido.")
+
+            conn = db()
+            try:
+                if idempotency_key:
+                    existing = execute(
+                        conn,
+                        "SELECT appointment_id FROM integration_keys WHERE idempotency_key = ?",
+                        (idempotency_key,),
+                    ).fetchone()
+                    if existing and existing["appointment_id"]:
+                        return self.json({
+                            "appointment": self.integration_appointment_response(conn, existing["appointment_id"]),
+                            "idempotent_replay": True,
+                        })
+                selection = service_selection(conn, self.integration_service_ids(payload))
+                lock_appointment_day(conn, date_value)
+                if status != "Cancelado" and appointment_conflicts(
+                    conn, date_value, time_value, selection["duration_minutes"]
+                ):
+                    return self.bad("Esse período não está mais disponível.", 409)
+                execute(
+                    conn,
+                    """
+                    INSERT INTO clients (name, phone, neighborhood)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(phone) DO UPDATE SET
+                        name = excluded.name,
+                        neighborhood = CASE WHEN excluded.neighborhood != ''
+                            THEN excluded.neighborhood ELSE clients.neighborhood END
+                    """,
+                    (client_name, client_phone, neighborhood),
+                )
+                client_id = execute(
+                    conn, "SELECT id FROM clients WHERE phone = ?", (client_phone,)
+                ).fetchone()["id"]
+                price_value = payload.get("price_cents", selection["price_cents"])
+                try:
+                    charged_price_cents = int(price_value)
+                except (TypeError, ValueError):
+                    return self.bad("Informe um valor válido em centavos.")
+                if charged_price_cents < 0:
+                    return self.bad("Informe um valor válido em centavos.")
+                primary_service_id = selection["services"][0]["id"]
+                params = (
+                    primary_service_id, client_id, date_value, time_value, notes,
+                    charged_price_cents, "admin", status,
+                )
+                if database.kind == "postgres":
+                    cursor = execute(
+                        conn,
+                        """
+                        INSERT INTO appointments
+                            (service_id, client_id, appointment_date, appointment_time, notes,
+                             charged_price_cents, source, status)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        RETURNING id
+                        """,
+                        params,
+                    )
+                    appointment_id = cursor.fetchone()["id"]
+                else:
+                    cursor = execute(
+                        conn,
+                        """
+                        INSERT INTO appointments
+                            (service_id, client_id, appointment_date, appointment_time, notes,
+                             charged_price_cents, source, status)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        params,
+                    )
+                    appointment_id = cursor.lastrowid
+                set_appointment_services(
+                    conn, appointment_id, [service["id"] for service in selection["services"]]
+                )
+                if idempotency_key:
+                    execute(
+                        conn,
+                        "INSERT INTO integration_keys (idempotency_key, operation, appointment_id) "
+                        "VALUES (?, 'create_appointment', ?)",
+                        (idempotency_key, appointment_id),
+                    )
+                conn.commit()
+                return self.json({
+                    "appointment": self.integration_appointment_response(conn, appointment_id),
+                    "idempotent_replay": False,
+                }, 201)
+            except ValueError as exc:
+                conn.rollback()
+                return self.bad(str(exc))
+            except Exception as exc:
+                conn.rollback()
+                if exc.__class__.__name__ in ["IntegrityError", "UniqueViolation"]:
+                    return self.bad("Conflito ao salvar: horário ocupado ou operação repetida.", 409)
+                raise
+            finally:
+                conn.close()
+
+        if parsed.path == "/api/integration/v1/blocked-slots":
+            date_value = str(payload.get("date", payload.get("slot_date", ""))).strip()
+            time_value = str(payload.get("time", payload.get("slot_time", ""))).strip()[:5]
+            if not parse_date(date_value):
+                return self.bad("Informe uma data válida.")
+            try:
+                dt.datetime.strptime(time_value, "%H:%M")
+            except ValueError:
+                return self.bad("Informe um horário válido.")
+            conn = db()
+            try:
+                cursor = execute(
+                    conn,
+                    """
+                    INSERT INTO blocked_slots (slot_date, slot_time, reason)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(slot_date, slot_time) DO UPDATE SET reason = excluded.reason
+                    RETURNING id
+                    """,
+                    (date_value, time_value, str(payload.get("reason", "")).strip()),
+                )
+                row = cursor.fetchone()
+                conn.commit()
+                return self.json({"ok": True, "id": row["id"] if row else None}, 201)
+            finally:
+                conn.close()
+
         self.send_error(404)
 
     def route_public_post(self, parsed):
@@ -2573,7 +3151,7 @@ class Handler(SimpleHTTPRequestHandler):
                 service_check = execute(
                     conn,
                     """
-                    SELECT id, name, catalog_key, price_cents, minor_policy
+                    SELECT id, name, catalog_key, price_cents, duration_minutes, minor_policy
                     FROM services WHERE id = ? AND active = 1
                     """,
                     (service_id,),
@@ -2631,6 +3209,11 @@ class Handler(SimpleHTTPRequestHandler):
 
             conn = db()
             try:
+                lock_appointment_day(conn, date_value)
+                if appointment_conflicts(
+                    conn, date_value, time_value, int(service_check["duration_minutes"] or 90)
+                ):
+                    return self.bad("Esse horário não está mais disponível.", 409)
                 birth_date_value = consent_data["birth_date"] if consent_data else ""
                 execute(conn, """
                     INSERT INTO clients (name, phone, birth_date)
@@ -2684,6 +3267,7 @@ class Handler(SimpleHTTPRequestHandler):
                         appointment_params,
                     )
                     appointment_id = cursor.lastrowid
+                set_appointment_services(conn, appointment_id, [service_id])
                 if consent_data:
                     guardian = consent_data["guardian"]
                     policy = consent_data["policy"]
@@ -2961,11 +3545,20 @@ class Handler(SimpleHTTPRequestHandler):
             conn = db()
             try:
                 client = execute(conn, "SELECT id FROM clients WHERE id = ?", (client_id,)).fetchone()
-                service = execute(conn, "SELECT id, price_cents FROM services WHERE id = ?", (service_id,)).fetchone()
+                service = execute(
+                    conn,
+                    "SELECT id, price_cents, duration_minutes FROM services WHERE id = ?",
+                    (service_id,),
+                ).fetchone()
                 if not client:
                     return self.bad("Cliente não encontrada.", 404)
                 if not service:
                     return self.bad("Serviço não encontrado.", 404)
+                lock_appointment_day(conn, date_value)
+                if status != "Cancelado" and appointment_conflicts(
+                    conn, date_value, time_value, service["duration_minutes"]
+                ):
+                    return self.bad("Esse período já está ocupado.", 409)
                 charged_price_cents = price_cents_from_label(payload.get("price"))
                 if charged_price_cents is None:
                     charged_price_cents = int(service["price_cents"])
@@ -2993,6 +3586,7 @@ class Handler(SimpleHTTPRequestHandler):
                         params,
                     )
                     appointment_id = cursor.lastrowid
+                set_appointment_services(conn, appointment_id, [service_id])
                 conn.commit()
                 admin_log(f"atendimento manual criado: #{appointment_id} {date_value} {time_value}")
                 return self.json({"appointment": appointment_payload(appointment_id)}, 201)
@@ -3073,6 +3667,8 @@ class Handler(SimpleHTTPRequestHandler):
         self.send_error(404)
 
     def route_patch(self, parsed):
+        if parsed.path.startswith("/api/integration/v1/"):
+            return self.route_integration_patch(parsed)
         if not self.require_auth():
             return
         try:
@@ -3325,19 +3921,19 @@ class Handler(SimpleHTTPRequestHandler):
 
                 service = execute(
                     conn,
-                    "SELECT id FROM services WHERE id = ? AND active = 1",
+                    "SELECT id, duration_minutes FROM services WHERE id = ? AND active = 1",
                     (service_id,),
                 ).fetchone()
                 if not service:
                     return self.bad("Serviço inválido.")
 
-                same_slot = (
-                    int(current["service_id"]) == service_id
-                    and current["appointment_date"] == date_value
-                    and current["appointment_time"] == time_value
-                )
-                if not same_slot and status != "Cancelado" and time_value not in slots_for(date_value, service_id):
-                    return self.bad("Novo horário indisponível.", 409)
+                lock_appointment_day(conn, str(current["appointment_date"]))
+                if date_value != str(current["appointment_date"]):
+                    lock_appointment_day(conn, date_value)
+                if status != "Cancelado" and appointment_conflicts(
+                    conn, date_value, time_value, service["duration_minutes"], appointment_id
+                ):
+                    return self.bad("Novo período indisponível.", 409)
 
                 execute(
                     conn,
@@ -3357,6 +3953,7 @@ class Handler(SimpleHTTPRequestHandler):
                     """,
                     (service_id, date_value, time_value, notes, status, charged_price_cents, appointment_id),
                 )
+                set_appointment_services(conn, appointment_id, [service_id])
                 conn.commit()
                 admin_log(f"agendamento atualizado: #{appointment_id} {status} {date_value} {time_value}")
                 return self.json({"appointment": appointment_payload(appointment_id)})
@@ -3368,7 +3965,118 @@ class Handler(SimpleHTTPRequestHandler):
                 conn.close()
         self.send_error(404)
 
+    def route_integration_patch(self, parsed):
+        if not self.require_integration_auth():
+            return
+        parts = parsed.path.strip("/").split("/")
+        if len(parts) != 5 or parts[:4] != ["api", "integration", "v1", "appointments"]:
+            return self.send_error(404)
+        try:
+            appointment_id = int(parts[4])
+            payload = parse_json(self)
+        except (TypeError, ValueError, json.JSONDecodeError):
+            return self.bad("Dados do agendamento inválidos.")
+        conn = db()
+        try:
+            current = execute(
+                conn,
+                """
+                SELECT a.*, c.name AS client_name, c.phone AS client_phone,
+                       c.neighborhood AS client_neighborhood
+                FROM appointments a
+                JOIN clients c ON c.id = a.client_id
+                WHERE a.id = ?
+                """,
+                (appointment_id,),
+            ).fetchone()
+            if not current:
+                return self.bad("Agendamento não encontrado.", 404)
+            status = normalized_appointment_status(payload.get("status", current["status"]))
+            date_value = str(payload.get("date", payload.get("appointment_date", current["appointment_date"]))).strip()
+            time_value = str(payload.get("time", payload.get("appointment_time", current["appointment_time"]))).strip()[:5]
+            notes = str(payload.get("notes", current["notes"] or "")).strip()
+            if not parse_date(date_value):
+                return self.bad("Informe uma data válida.")
+            try:
+                dt.datetime.strptime(time_value, "%H:%M")
+            except ValueError:
+                return self.bad("Informe um horário válido.")
+            existing_services = appointment_service_rows(conn, appointment_id)
+            service_values = self.integration_service_ids(payload, current["service_id"])
+            if "service_ids" not in payload and "services" not in payload and "service_id" not in payload:
+                service_values = [item["id"] for item in existing_services] or [current["service_id"]]
+            selection = service_selection(conn, service_values)
+            lock_appointment_day(conn, str(current["appointment_date"]))
+            if date_value != str(current["appointment_date"]):
+                lock_appointment_day(conn, date_value)
+            if status != "Cancelado" and appointment_conflicts(
+                conn, date_value, time_value, selection["duration_minutes"], appointment_id
+            ):
+                return self.bad("Esse período não está mais disponível.", 409)
+            client_payload = payload.get("client", {}) if isinstance(payload.get("client"), dict) else {}
+            client_name = str(client_payload.get("name", payload.get("client_name", current["client_name"]))).strip()
+            client_phone = phone_digits(client_payload.get("phone", payload.get("client_phone", current["client_phone"])))
+            neighborhood = str(client_payload.get(
+                "neighborhood", payload.get("client_neighborhood", current["client_neighborhood"] or "")
+            )).strip()
+            if not client_name or not valid_phone(client_phone):
+                return self.bad("Informe nome e WhatsApp válidos para a cliente.")
+            price_value = payload.get("price_cents", current["charged_price_cents"])
+            if price_value is None:
+                price_value = selection["price_cents"]
+            try:
+                price_cents = int(price_value)
+            except (TypeError, ValueError):
+                return self.bad("Informe um valor válido em centavos.")
+            if price_cents < 0:
+                return self.bad("Informe um valor válido em centavos.")
+            execute(
+                conn,
+                """
+                INSERT INTO clients (name, phone, neighborhood)
+                VALUES (?, ?, ?)
+                ON CONFLICT(phone) DO UPDATE SET
+                    name = excluded.name,
+                    neighborhood = CASE WHEN excluded.neighborhood != ''
+                        THEN excluded.neighborhood ELSE clients.neighborhood END
+                """,
+                (client_name, client_phone, neighborhood),
+            )
+            selected_client = execute(
+                conn, "SELECT id FROM clients WHERE phone = ?", (client_phone,)
+            ).fetchone()
+            execute(
+                conn,
+                """
+                UPDATE appointments
+                SET service_id = ?, client_id = ?, appointment_date = ?, appointment_time = ?, notes = ?,
+                    status = ?, charged_price_cents = ?, updated_at = CURRENT_TIMESTAMP
+                WHERE id = ?
+                """,
+                (
+                    selection["services"][0]["id"], selected_client["id"], date_value, time_value, notes,
+                    status, price_cents, appointment_id,
+                ),
+            )
+            set_appointment_services(
+                conn, appointment_id, [service["id"] for service in selection["services"]]
+            )
+            conn.commit()
+            return self.json({"appointment": self.integration_appointment_response(conn, appointment_id)})
+        except ValueError as exc:
+            conn.rollback()
+            return self.bad(str(exc))
+        except Exception as exc:
+            conn.rollback()
+            if exc.__class__.__name__ in ["IntegrityError", "UniqueViolation"]:
+                return self.bad("Conflito ao salvar: horário ocupado ou telefone já cadastrado.", 409)
+            raise
+        finally:
+            conn.close()
+
     def route_delete(self, parsed):
+        if parsed.path.startswith("/api/integration/v1/"):
+            return self.route_integration_delete(parsed)
         if not self.require_auth():
             return
         parts = parsed.path.strip("/").split("/")
@@ -3426,6 +4134,24 @@ class Handler(SimpleHTTPRequestHandler):
             self.send_error(404)
         finally:
             conn.close()
+
+    def route_integration_delete(self, parsed):
+        if not self.require_integration_auth():
+            return
+        parts = parsed.path.strip("/").split("/")
+        if len(parts) == 5 and parts[:4] == ["api", "integration", "v1", "blocked-slots"]:
+            try:
+                blocked_slot_id = int(parts[4])
+            except ValueError:
+                return self.bad("Bloqueio inválido.")
+            conn = db()
+            try:
+                execute(conn, "DELETE FROM blocked_slots WHERE id = ?", (blocked_slot_id,))
+                conn.commit()
+                return self.json({"ok": True})
+            finally:
+                conn.close()
+        self.send_error(404)
 
 
 if __name__ == "__main__":

@@ -37,6 +37,7 @@ LETICIA_WHATSAPP=5521972803611
 INSTAGRAM_URL=https://www.instagram.com/leticiar_naildesigner
 DATABASE_URL=
 SECRET_KEY=trocar_em_producao
+INTEGRATION_TOKEN=
 ```
 
 Variaveis:
@@ -49,6 +50,7 @@ Variaveis:
 - `INSTAGRAM_URL`: URL oficial do Instagram.
 - `DATABASE_URL`: URL PostgreSQL/Supabase. Vazio usa SQLite local.
 - `SECRET_KEY`: segredo para assinar sessao admin. Em producao, use valor longo e aleatorio.
+- `INTEGRATION_TOKEN`: segredo longo usado somente na comunicação servidor-a-servidor com o painel Administração Studio LR.
 
 ## Rodar local
 
@@ -207,6 +209,18 @@ Rotas administrativas protegidas por login:
 - `DELETE /api/admin/blocked-days/:id`
 - `DELETE /api/admin/extra-slots/:id`
 
+Rotas privadas de integração, protegidas por `Authorization: Bearer <INTEGRATION_TOKEN>`:
+
+- `GET /api/integration/v1/health`
+- `GET /api/integration/v1/snapshot?from=AAAA-MM-DD&to=AAAA-MM-DD`
+- `GET /api/integration/v1/availability?date=AAAA-MM-DD&service_ids=1,2`
+- `POST /api/integration/v1/appointments`
+- `PATCH /api/integration/v1/appointments/:id`
+- `POST /api/integration/v1/blocked-slots`
+- `DELETE /api/integration/v1/blocked-slots/:id`
+
+Criações de agendamento aceitam `Idempotency-Key`, impedindo que uma repetição de rede gere outro atendimento. O painel pode enviar `service_ids` para registrar mais de um serviço no mesmo horário.
+
 A disponibilidade semanal oferece somente `08:00`, `14:00` e `19:30`, de
 segunda a sábado. Pelo painel administrativo, **Horários > Adicionar horário
 disponível** libera um horário adicional para uma data específica.
@@ -228,6 +242,7 @@ As rotas antigas `/api/services`, `/api/availability` e `/api/appointments` cont
 - `SECRET_KEY` assina a sessao admin.
 - `.env`, banco SQLite e caches ficam no `.gitignore`.
 - `DATABASE_URL` e `SECRET_KEY` nao sao enviados ao frontend.
+- `INTEGRATION_TOKEN` fica somente nos backends e nunca deve ser enviado ao navegador.
 - Rotas admin exigem cookie de sessao assinado.
 - Mensagens de erro para clientes sao amigaveis.
 
